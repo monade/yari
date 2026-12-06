@@ -70,7 +70,8 @@ The repository includes:
 
 ### yari CLI
 
-The quickest way to start a game of your own. Install the CLI (macOS and Linux):
+The quickest way to start a game of your own. Install the CLI (macOS 11+, or Linux with
+glibc 2.38+, e.g. Ubuntu 24.04 or Debian 13):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/monade/yari/main/install.sh | sh
