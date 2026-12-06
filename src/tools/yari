@@ -30,7 +30,8 @@ usage() {
     cat <<EOF
 usage: yari new <name>                  create a project in ./<name>
        yari build [desktop|web|esp32]   build the current project (default: desktop)
-       yari run [desktop|web|esp32]     build and run it (esp32: flash and monitor)
+       yari run [desktop|web|esp32|esp32-debug]
+                                        build and run it (esp32: flash, esp32-debug: flash and monitor)
        yari map_builder [--regen] [level.h]
                                         edit main/<level.h> (default: level.h)
        yari doctor                      check the toolchains
@@ -82,6 +83,7 @@ idf_env() {
     local script
     script=$(idf_script)
     [ -f "$script" ] || die "ESP-IDF not found: $IDF_HINT"
+    # shellcheck source=/dev/null
     . "$script" >/dev/null || die "failed to activate ESP-IDF with $script"
 }
 
@@ -115,12 +117,12 @@ cmd_build() {
 }
 
 cmd_run() {
-    local target=${1:-desktop}
-    cmd_build "$target"
-    case $target in
-        desktop) exec "build/desktop/$NAME" ;;
-        web)     exec emrun build/web/index.html ;;
-        esp32)   exec idf.py -B build/esp32 flash monitor ;;
+    case ${1:-desktop} in
+        desktop)     cmd_build desktop; exec "build/desktop/$NAME" ;;
+        web)         cmd_build web; exec emrun build/web/index.html ;;
+        esp32)       cmd_build esp32; exec idf.py -B build/esp32 flash ;;
+        esp32-debug) cmd_build esp32; exec idf.py -B build/esp32 flash monitor ;;
+        *) usage ;;
     esac
 }
 

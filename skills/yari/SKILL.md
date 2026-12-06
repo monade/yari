@@ -28,7 +28,7 @@ Every command runs from anywhere inside the project (the directory holding
 | --- | --- |
 | `yari new <name>` | create `./<name>` from the template: a small room and a player you can walk around |
 | `yari build [desktop\|web\|esp32]` | pack `assets/`, then compile; default `desktop`. Output in `build/<target>/` |
-| `yari run [desktop\|web\|esp32]` | build, then start the binary / serve the page with `emrun` / flash and monitor the board |
+| `yari run [desktop\|web\|esp32\|esp32-debug]` | build, then start the binary / serve the page with `emrun` / flash the board / flash it and open the serial monitor |
 | `yari map_builder [level.h]` | open the visual editor on `main/<level.h>` (default `level.h`) |
 | `yari map_builder --regen [level.h]` | regenerate a level from its state block, headless |
 | `yari doctor` | check the toolchains: `cc`, `emcc`, ESP-IDF; prints how to install what is missing |

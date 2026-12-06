@@ -88,7 +88,8 @@ is missing.
 yari new mygame && cd mygame
 yari run                  # desktop
 yari run web              # build and open in the browser
-yari run esp32            # build, flash and monitor
+yari run esp32            # build and flash
+yari run esp32-debug      # build, flash and open the serial monitor
 yari map_builder          # edit main/level.h
 ```
 
