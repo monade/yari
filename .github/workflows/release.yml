@@ -33,7 +33,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag matches the engine version
-        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version: "\(.*\)"/\1/p' src/yari/idf_component.yml)"
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version: "\(.*\)"/\1/p' src/yari/idf_component.yml)"
       - uses: actions/download-artifact@v4
         with:
           path: dist
