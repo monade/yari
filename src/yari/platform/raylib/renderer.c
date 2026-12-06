@@ -3,6 +3,8 @@
 #include <math.h>
 #include <stdlib.h>
 
+#define WINDOW_WIDTH 960
+
 static yr_pixel_t *framebuffer = NULL;
 static int framebuffer_width = 0;
 static int framebuffer_height = 0;
@@ -82,8 +84,12 @@ yr_pixel_t *get_framebuffer() {
 }
 
 void yr_renderer_init(int width, int height, const char *title, unsigned int target_fps) {
+    // Small framebuffers open at the largest integer multiple that keeps the window within
+    // WINDOW_WIDTH. Sized at creation: resizing afterwards leaves a stale viewport on macOS.
+    int scale = WINDOW_WIDTH / width;
+    if (scale < 1) scale = 1;
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    InitWindow(width, height, title);
+    InitWindow(width * scale, height * scale, title);
     if(target_fps > 0) SetTargetFPS(target_fps);
     SetTraceLogLevel(LOG_WARNING);
 

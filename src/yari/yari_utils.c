@@ -28,6 +28,7 @@ bool yr_timer_is_started(const YrTimer *timer) {
 
 void yr_start_animation(YrAnimationStack *stack, YrAnimation a, float pop_after) {
     YrAnimationData anim = {0};
+    anim.timer = yr_timer_start(a.duration);
     anim.frames = a.frames;
     anim.frame_count = a.frame_count;
     anim.duration = a.duration;

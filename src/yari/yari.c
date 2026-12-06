@@ -247,6 +247,7 @@ void YR_PERF_ATTR yr_raycast_walls(YrContext *ctx, Vector2 dir, int slice_x) {
 
         float wall_dist = ray_dist;
         float diff;
+        bool mirrored; // the texture's u axis points to the screen's left, so it reads backwards
         bool is_diagonal = map_cell->kind == YR_WK_THIN_D1 || map_cell->kind == YR_WK_THIN_D2 || map_cell->kind == YR_WK_THIN_X;
 
         if (is_diagonal) {
@@ -284,7 +285,7 @@ void YR_PERF_ATTR yr_raycast_walls(YrContext *ctx, Vector2 dir, int slice_x) {
 
             wall_dist = best_t;
             diff = best_s;
-            hit_vertical = best_side;
+            mirrored = best_side;
         } else {
             // FULL is a solid box that recedes by slide/128 along each axis
             // (a positive slide recedes the cell's low corner, a negative
@@ -333,7 +334,9 @@ void YR_PERF_ATTR yr_raycast_walls(YrContext *ctx, Vector2 dir, int slice_x) {
             if (diff < 0.0f) diff += 1.0f;
 
             float slide_frac = (float)(hit_vertical ? map_cell->slide_y : map_cell->slide_x) / 128.0f;
-            diff = slide_frac >= 0.0f ? diff - slide_frac : 1.0f + slide_frac - diff;
+            diff -= slide_frac; // anchor the texture to the receding edge so it slides with it
+            // u runs along +y on x faces and +x on y faces; the screen's right is (-dir.y, dir.x).
+            mirrored = hit_vertical ? dir.x < 0.0f : dir.y > 0.0f;
         }
 
         float dist = wall_dist;
@@ -358,7 +361,7 @@ void YR_PERF_ATTR yr_raycast_walls(YrContext *ctx, Vector2 dir, int slice_x) {
         int texture_x = (int)(diff * (float)YR_TEXTURE_SIZE);
         if (texture_x < 0) texture_x = 0;
         if (texture_x >= YR_TEXTURE_SIZE) texture_x = YR_TEXTURE_SIZE - 1;
-        if (hit_vertical) texture_x = YR_TEXTURE_SIZE - texture_x - 1;
+        if (mirrored) texture_x = YR_TEXTURE_SIZE - texture_x - 1;
 
         int hmax = h;
         if (hmax > ctx->screen_height) hmax = ctx->screen_height;
