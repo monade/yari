@@ -624,15 +624,18 @@ static void load_asset_textures(Assets *assets) {
     }
 }
 
+/* Runs before load_asset_textures and reads images on the CPU, so --regen needs no window. */
 static void filter_assets_by_size(Assets *assets, int w, int h) {
     size_t write = 0;
     for (size_t i = 0; i < assets->length; i++) {
         Asset *asset = &assets->data[i];
-        if (asset->texture.width == w && asset->texture.height == h) {
+        Image image = LoadImage(asset->path);
+        bool keep = image.width == w && image.height == h;
+        UnloadImage(image);
+        if (keep) {
             if (write != i) assets->data[write] = assets->data[i];
             write++;
         } else {
-            if (asset->texture.id != 0) UnloadTexture(asset->texture);
             free(asset->name);
             free(asset->path);
             free(asset->texture_symbol);
@@ -3656,20 +3659,65 @@ static bool loaded_level_add_collision_layer(LoadedLevel *loaded, const char *ra
     return true;
 }
 
-static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload, int *missing_assets) {
+/* Problems found while loading a level. The editor only shows the error count; --regen prints
+   each one and refuses to write when there are errors. Warnings are only produced by check_level. */
+typedef struct {
+    bool strict; // --regen: print every problem to stderr and run check_level
+    const char *path;
+    int line; // state block line being parsed, 0 when the problem isn't tied to one
+    int errors;
+    int warnings;
+} Report;
+
+static void report(Report *r, bool error, const char *fmt, ...) {
+    if (error) r->errors++;
+    else r->warnings++;
+    if (!r->strict) return;
+    if (r->line > 0) fprintf(stderr, "%s:%d: %s: ", r->path, r->line, error ? "error" : "warning");
+    else fprintf(stderr, "%s: %s: ", r->path, error ? "error" : "warning");
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+}
+
+/* Reports a line the loader can't accept at all, which aborts the load. */
+#define reject(r, ...) (report((r), true, __VA_ARGS__), false)
+
+/* "NULL_ASSET" and "0" mean "no texture"; any other unresolved symbol is a missing asset. */
+static int resolve_asset(const App *app, Report *r, const char *symbol) {
+    int asset_index = asset_index_from_symbol(app, symbol);
+    if (asset_index < 0 && strcmp(symbol, "NULL_ASSET") != 0 && strcmp(symbol, "0") != 0) {
+        report(r, true, "unknown texture %s (not a 64x64 image in the assets directory)", symbol);
+    }
+    return asset_index;
+}
+
+/* floor/ceil/wall lines address a cell, so they need a size line first and must fall inside it. */
+static bool cell_line_inside(Report *r, const LoadedLevel *loaded, int x, int y) {
+    if (!loaded->has_size) return reject(r, "cell line before the size line");
+    if (!wall_grid_inside(&loaded->map, x, y)) return reject(r, "cell %d %d is outside the %dx%d map", x, y, loaded->map.cols, loaded->map.rows);
+    return true;
+}
+
+static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload, Report *r) {
     if (payload[0] == '\0' || strcmp(payload, MAP_BUILDER_STATE_BEGIN) == 0 || strcmp(payload, MAP_BUILDER_STATE_END) == 0) return true;
 
     int version = 0;
     if (sscanf(payload, "version %d", &version) == 1) {
         /* accept older versions too (e.g. pre level_gen.h split) so existing level headers can be
            loaded and re-saved in the current format instead of being rejected outright. */
-        return version >= 1 && version <= MAP_BUILDER_STATE_VERSION;
+        if (version < 1 || version > MAP_BUILDER_STATE_VERSION) return reject(r, "unsupported version %d (max %d)", version, MAP_BUILDER_STATE_VERSION);
+        return true;
     }
 
     int cols = 0;
     int rows = 0;
     if (sscanf(payload, "size %d %d", &cols, &rows) == 2) {
-        if (cols < MIN_MAP_SIZE || rows < MIN_MAP_SIZE || cols > MAX_MAP_SIZE || rows > MAX_MAP_SIZE) return false;
+        if (cols < MIN_MAP_SIZE || rows < MIN_MAP_SIZE || cols > MAX_MAP_SIZE || rows > MAX_MAP_SIZE) {
+            return reject(r, "size %d %d is out of range %d..%d", cols, rows, MIN_MAP_SIZE, MAX_MAP_SIZE);
+        }
         if (loaded->has_size) {
             wall_grid_free(&loaded->map);
             wall_map_free(&loaded->floor_map);
@@ -3686,10 +3734,10 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
     char surface_name[16] = {0};
     char texture_symbol[128] = {0};
     if (sscanf(payload, "surface %15s %127s", surface_name, texture_symbol) == 2) {
-        int asset_index = asset_index_from_symbol(app, texture_symbol);
-        if (asset_index < 0 && strcmp(texture_symbol, "NULL_ASSET") != 0 && strcmp(texture_symbol, "0") != 0) (*missing_assets)++;
+        int asset_index = resolve_asset(app, r, texture_symbol);
         if (strcmp(surface_name, "floor") == 0) loaded->floor_asset = asset_index;
         else if (strcmp(surface_name, "ceil") == 0) loaded->ceil_asset = asset_index;
+        else report(r, true, "unknown surface %s (expected floor or ceil)", surface_name);
         return true;
     }
 
@@ -3729,7 +3777,8 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
     char layer_name[MASK_NAME_SIZE] = {0};
     unsigned int shift = 0;
     if (sscanf(payload, "layer %31s %u", layer_name, &shift) == 2) {
-        return loaded_level_add_collision_layer(loaded, layer_name, shift);
+        if (loaded_level_add_collision_layer(loaded, layer_name, shift)) return true;
+        return reject(r, "invalid layer %s %u (shift must be 1..%d, name unique and not NONE/WALL/ALL)", layer_name, shift, MAX_CUSTOM_MASKS);
     }
 
     char init_fn_name[ENTITY_NAME_SIZE] = {0};
@@ -3769,7 +3818,8 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
     int fields = sscanf(payload, "wall %d %d %d %d %127s %d %d %d", &x, &y, &kind, &textured_int, token, &slide_x, &slide_y, &transparent_int);
     if (fields != 8) fields = sscanf(payload, "wall %d %d %d %d %127s %d %d", &x, &y, &kind, &textured_int, token, &slide_x, &slide_y);
     if (fields == 8 || fields == 7) {
-        if (!loaded->has_size || !wall_grid_inside(&loaded->map, x, y)) return false;
+        if (!cell_line_inside(r, loaded, x, y)) return false;
+        if (kind < WALL_KIND_EMPTY || kind > WALL_KIND_THIN_D2) report(r, true, "wall kind %d is out of range 0..%d", kind, WALL_KIND_THIN_D2);
         WallCell cell = {0};
         cell.kind = clamp_int(kind, WALL_KIND_EMPTY, WALL_KIND_THIN_D2);
         cell.textured = textured_int != 0;
@@ -3777,9 +3827,8 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
         cell.slide_x = clamp_int(slide_x, -128, 127);
         cell.slide_y = clamp_int(slide_y, -128, 127);
         if (cell.textured) {
-            int asset_index = asset_index_from_symbol(app, token);
+            int asset_index = resolve_asset(app, r, token);
             if (asset_index < 0) {
-                if (strcmp(token, "NULL_ASSET") != 0 && strcmp(token, "0") != 0) (*missing_assets)++;
                 cell.kind = WALL_KIND_EMPTY; // can't author a textured wall with no resolvable texture
             } else {
                 cell.asset_index = asset_index;
@@ -3795,38 +3844,18 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
 
     char legacy_wall_symbol[128] = {0};
     if (sscanf(payload, "wall %d %d %127s", &x, &y, legacy_wall_symbol) == 3) {
-        if (!loaded->has_size || !wall_grid_inside(&loaded->map, x, y)) return false;
-        int asset_index = asset_index_from_symbol(app, legacy_wall_symbol);
-        if (asset_index < 0) {
-            if (strcmp(legacy_wall_symbol, "NULL_ASSET") != 0 && strcmp(legacy_wall_symbol, "0") != 0) (*missing_assets)++;
-            return true;
-        }
+        if (!cell_line_inside(r, loaded, x, y)) return false;
+        int asset_index = resolve_asset(app, r, legacy_wall_symbol);
+        if (asset_index < 0) return true;
         WallCell *dst = wall_grid_cell(&loaded->map, x, y);
         if (dst) *dst = (WallCell){.kind = WALL_KIND_FULL, .textured = true, .asset_index = asset_index, .slide_x = 0, .slide_y = 0};
         return true;
     }
 
-    if (sscanf(payload, "floor %d %d %127s", &x, &y, texture_symbol) == 3) {
-        if (!loaded->has_size || !wall_map_inside(&loaded->floor_map, x, y)) return false;
-        int asset_index = asset_index_from_symbol(app, texture_symbol);
-        if (asset_index < 0) {
-            if (strcmp(texture_symbol, "NULL_ASSET") != 0 && strcmp(texture_symbol, "0") != 0) (*missing_assets)++;
-            return true;
-        }
-        int *cell = wall_map_cell(&loaded->floor_map, x, y);
-        if (cell) *cell = asset_index;
-        return true;
-    }
-
-    if (sscanf(payload, "ceil %d %d %127s", &x, &y, texture_symbol) == 3) {
-        if (!loaded->has_size || !wall_map_inside(&loaded->ceil_map, x, y)) return false;
-        int asset_index = asset_index_from_symbol(app, texture_symbol);
-        if (asset_index < 0) {
-            if (strcmp(texture_symbol, "NULL_ASSET") != 0 && strcmp(texture_symbol, "0") != 0) (*missing_assets)++;
-            return true;
-        }
-        int *cell = wall_map_cell(&loaded->ceil_map, x, y);
-        if (cell) *cell = asset_index;
+    if (sscanf(payload, "floor %d %d %127s", &x, &y, texture_symbol) == 3 || sscanf(payload, "ceil %d %d %127s", &x, &y, texture_symbol) == 3) {
+        if (!cell_line_inside(r, loaded, x, y)) return false;
+        WallMap *map = payload[0] == 'f' ? &loaded->floor_map : &loaded->ceil_map;
+        *wall_map_cell(map, x, y) = resolve_asset(app, r, texture_symbol);
         return true;
     }
 
@@ -3864,8 +3893,7 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
     if (entity_fields == 16 || entity_fields == 15 || entity_fields == 14 || entity_fields == 13 || entity_fields == 12 || entity_fields == 11) {
         exported_val = (ignored_fn[0] != '-') ? atoi(ignored_fn) : 0;
         sanitize_identifier(entity.name, sizeof(entity.name), entity_name, "entity", false);
-        entity.asset_index = asset_index_from_symbol(app, texture_symbol);
-        if (entity.asset_index < 0 && strcmp(texture_symbol, "NULL_ASSET") != 0 && strcmp(texture_symbol, "0") != 0) (*missing_assets)++;
+        entity.asset_index = resolve_asset(app, r, texture_symbol);
         entity.disabled = disabled != 0;
         entity.exported = exported_val != 0;
         entity.collision_mask = entity_mask;
@@ -3905,9 +3933,7 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
             int sym_consumed = 0;
             if (sscanf(p, "%127s%n", sym, &sym_consumed) != 1) break;
             p += sym_consumed;
-            int asset_idx = asset_index_from_symbol(app, sym);
-            if (asset_idx < 0 && strcmp(sym, "NULL_ASSET") != 0 && strcmp(sym, "0") != 0) (*missing_assets)++;
-            anim.frames[fi] = asset_idx;
+            anim.frames[fi] = resolve_asset(app, r, sym);
             anim.frame_count++;
         }
         da_append(&loaded->animations, anim);
@@ -3952,10 +3978,13 @@ static bool parse_state_line(App *app, LoadedLevel *loaded, const char *payload,
                 }
             }
             da_append(&loaded->triggers, trig);
+        } else {
+            report(r, true, "unknown trigger shape %s (expected rect, circle or poly)", trigger_shape_buf);
         }
         return true;
     }
 
+    report(r, true, "unrecognized line: %s", payload);
     return true;
 }
 
@@ -4125,45 +4154,148 @@ static void apply_loaded_level_gen(App *app, LoadedLevel *loaded) {
 }
 
 /* Parses one MAP_BUILDER_STATE_BEGIN/END block found anywhere in `data` (mutated in place). */
-static bool parse_state_block(App *app, LoadedLevel *loaded, char *data, const char *path, int *missing_assets, bool report_status) {
+static bool parse_state_block(App *app, LoadedLevel *loaded, char *data, const char *path, Report *r, bool report_status) {
+    r->path = path;
+    r->line = 0;
     char *begin = strstr(data, MAP_BUILDER_STATE_BEGIN);
-    if (!begin) {
-        if (report_status) set_status_kind(app, STATUS_WARNING, "No saved builder state in %s", path);
-        return false;
-    }
-    begin = strchr(begin, '\n');
-    if (!begin) {
-        if (report_status) set_status_kind(app, STATUS_ERROR, "Invalid builder state in %s", path);
-        return false;
-    }
-    begin++;
-
-    char *end = strstr(begin, MAP_BUILDER_STATE_END);
+    char *end = begin ? strstr(begin, MAP_BUILDER_STATE_END) : NULL;
     if (!end) {
-        if (report_status) set_status_kind(app, STATUS_ERROR, "Invalid builder state in %s", path);
-        return false;
+        if (report_status) set_status_kind(app, STATUS_WARNING, "No saved builder state in %s", path);
+        return reject(r, "no " MAP_BUILDER_STATE_BEGIN "/" MAP_BUILDER_STATE_END " block");
     }
     *end = '\0';
 
-    char *line = begin;
-    while (line && *line) {
+    r->line = 1;
+    for (char *c = data; c < begin; c++) r->line += *c == '\n';
+    for (char *line = begin; line; r->line++) {
         char *next = strchr(line, '\n');
         if (next) *next++ = '\0';
 
-        char *payload = state_line_payload(line);
-        if (!parse_state_line(app, loaded, payload, missing_assets)) {
-            if (report_status) set_status_kind(app, STATUS_ERROR, "Invalid builder state in %s", path);
+        if (!parse_state_line(app, loaded, state_line_payload(line), r)) {
+            if (report_status) set_status_kind(app, STATUS_ERROR, "Invalid builder state in %s:%d", path, r->line);
             return false;
         }
-
         line = next;
     }
-
+    r->line = 0;
     return true;
 }
 
-static bool load_level_header(App *app, Rectangle map_bounds, bool report_status) {
-    int missing_assets = 0;
+/* Closed full cells stop the player; a slide opens them like a door. */
+static bool cell_blocks(const WallGrid *map, int x, int y) {
+    const WallCell *cell = &map->cells[y * map->cols + x];
+    return cell->kind == WALL_KIND_FULL && cell->slide_x == 0 && cell->slide_y == 0;
+}
+
+static bool point_in_map(const WallGrid *map, float x, float y) {
+    return x >= 0.0f && y >= 0.0f && x < (float)map->cols && y < (float)map->rows;
+}
+
+/* Flood-fills the walkable cells from (x, y) looking for one on the border: past it nothing stops
+   the player, since physics has no collisions outside the map. */
+static bool reaches_border(const WallGrid *map, int x, int y, int *border_x, int *border_y) {
+    static const int dx[] = {1, -1, 0, 0};
+    static const int dy[] = {0, 0, 1, -1};
+    size_t count = (size_t)map->cols * (size_t)map->rows;
+    bool *seen = calloc(count, sizeof(*seen));
+    int *stack = malloc(count * sizeof(*stack));
+    int top = 0;
+    stack[top++] = y * map->cols + x;
+    seen[stack[0]] = true;
+    bool found = false;
+    while (top > 0 && !found) {
+        int cell = stack[--top];
+        int cx = cell % map->cols;
+        int cy = cell / map->cols;
+        found = cx == 0 || cy == 0 || cx == map->cols - 1 || cy == map->rows - 1;
+        if (found) {
+            *border_x = cx;
+            *border_y = cy;
+        }
+        for (int d = 0; d < 4 && !found; d++) {
+            int next = cell + dy[d] * map->cols + dx[d];
+            if (seen[next] || cell_blocks(map, cx + dx[d], cy + dy[d])) continue;
+            seen[next] = true;
+            stack[top++] = next;
+        }
+    }
+    free(seen);
+    free(stack);
+    return found;
+}
+
+static bool kind_defined(const LoadedLevel *loaded, int kind) {
+    for (size_t i = 0; i < loaded->kinds.length; i++) {
+        if (loaded->kinds.data[i].id == kind) return true;
+    }
+    return false;
+}
+
+static bool animation_defined(const LoadedLevel *loaded, const char *name) {
+    for (size_t i = 0; i < loaded->animations.length; i++) {
+        if (strcmp(loaded->animations.data[i].name, name) == 0) return true;
+    }
+    return false;
+}
+
+/* Sanity checks a parsed level can pass and still be broken in game: errors for levels that can't
+   work, warnings for things that are usually mistakes but can be intended. */
+static void check_level(const LoadedLevel *loaded, Report *r) {
+    const WallGrid *map = &loaded->map;
+    Vector2 p = loaded->player_pos;
+    int border_x = 0;
+    int border_y = 0;
+    if (!point_in_map(map, p.x, p.y)) report(r, true, "player_pos %g %g is outside the %dx%d map", p.x, p.y, map->cols, map->rows);
+    else if (cell_blocks(map, (int)p.x, (int)p.y)) report(r, true, "player_pos %g %g is inside a wall", p.x, p.y);
+    else if (reaches_border(map, (int)p.x, (int)p.y, &border_x, &border_y)) {
+        report(r, false, "the player can reach border cell %d %d and walk off the map", border_x, border_y);
+    }
+    if (loaded->player_dir.x == 0.0f && loaded->player_dir.y == 0.0f) report(r, true, "player_pos direction is 0 0");
+
+    uint32_t known_bits = 1u; // YR_CMSK_WALL
+    for (size_t i = 0; i < loaded->collision_layers.length; i++) known_bits |= loaded->collision_layers.data[i].value;
+
+    for (size_t i = 0; i < loaded->entities.length; i++) {
+        const PlacedEntity *e = &loaded->entities.data[i];
+        if (!point_in_map(map, e->pos.x, e->pos.y)) report(r, true, "entity %s at %g %g is outside the map", e->name, e->pos.x, e->pos.y);
+        else if (e->collision_mask != 0 && cell_blocks(map, (int)e->pos.x, (int)e->pos.y)) {
+            report(r, false, "entity %s at %g %g is inside a wall, nothing can touch it", e->name, e->pos.x, e->pos.y);
+        }
+        if (e->kind != 0 && !kind_defined(loaded, e->kind)) report(r, false, "entity %s has kind %d, which no kind_def defines", e->name, e->kind);
+        if (e->collision_mask != UINT32_MAX && (e->collision_mask & ~known_bits)) {
+            report(r, false, "entity %s collision mask 0x%X has bits no layer defines", e->name, e->collision_mask);
+        }
+        if (e->animation[0] != '\0' && !animation_defined(loaded, e->animation)) {
+            report(r, false, "entity %s plays animation %s, which no anim defines", e->name, e->animation);
+        }
+    }
+
+    for (size_t i = 0; i < loaded->triggers.length; i++) {
+        const Trigger *t = &loaded->triggers.data[i];
+        bool empty = false;
+        bool inside = true;
+        switch (t->shape) {
+            case TRIGGER_RECT:
+                empty = t->rect_w <= 0 || t->rect_h <= 0;
+                inside = t->rect_x >= 0 && t->rect_y >= 0 && t->rect_x + t->rect_w <= map->cols && t->rect_y + t->rect_h <= map->rows;
+                break;
+            case TRIGGER_CIRCLE:
+                empty = t->circle_radius <= 0.0f;
+                inside = point_in_map(map, t->circle_center.x, t->circle_center.y);
+                break;
+            case TRIGGER_POLY:
+                empty = t->point_count < 3;
+                for (int pi = 0; pi < t->point_count; pi++) {
+                    inside = inside && t->points[pi].x >= 0 && t->points[pi].y >= 0 && t->points[pi].x <= map->cols && t->points[pi].y <= map->rows;
+                }
+                break;
+        }
+        if (empty) report(r, true, "trigger %s has an empty area", t->name);
+        else if (!inside) report(r, true, "trigger %s extends outside the map", t->name);
+    }
+}
+
+static bool load_level_header(App *app, Rectangle map_bounds, Report *r, bool report_status) {
     LoadedLevel loaded = {0};
     loaded_level_init(&loaded);
 
@@ -4173,16 +4305,18 @@ static bool load_level_header(App *app, Rectangle map_bounds, bool report_status
         String gen_file = {0};
         gen_exists = read_file_null_terminated(app->level_gen_path, &gen_file);
         if (gen_exists) {
-            gen_ok = parse_state_block(app, &loaded, gen_file.data, app->level_gen_path, &missing_assets, report_status);
+            gen_ok = parse_state_block(app, &loaded, gen_file.data, app->level_gen_path, r, report_status);
         }
         da_free(&gen_file);
     }
 
+    r->path = app->output_path;
     String file = {0};
     if (!read_file_null_terminated(app->output_path, &file)) {
         /* new level: still pick up the shared level_gen.h state if it parsed cleanly */
         if (gen_exists && gen_ok) apply_loaded_level_gen(app, &loaded);
         if (report_status) set_status_kind(app, STATUS_ERROR, "Cannot read %s", app->output_path);
+        report(r, true, "cannot read the file");
         loaded_level_free(&loaded);
         da_free(&file);
         return false;
@@ -4191,16 +4325,18 @@ static bool load_level_header(App *app, Rectangle map_bounds, bool report_status
     bool ok = false;
     if (gen_exists && !gen_ok) goto cleanup;
 
-    if (!parse_state_block(app, &loaded, file.data, app->output_path, &missing_assets, report_status)) goto cleanup;
+    if (!parse_state_block(app, &loaded, file.data, app->output_path, r, report_status)) goto cleanup;
 
     if (!loaded.has_size) {
         if (report_status) set_status_kind(app, STATUS_ERROR, "Missing map size in %s", app->output_path);
+        report(r, true, "missing size line");
         goto cleanup;
     }
 
+    if (r->strict) check_level(&loaded, r);
     apply_loaded_level(app, &loaded, map_bounds);
     if (report_status) {
-        if (missing_assets > 0) set_status_kind(app, STATUS_WARNING, "Loaded %s (%d missing assets)", app->output_path, missing_assets);
+        if (r->errors > 0) set_status_kind(app, STATUS_WARNING, "Loaded %s (%d problems, map_builder --regen lists them)", app->output_path, r->errors);
         else set_status_kind(app, STATUS_SUCCESS, "Loaded %s", app->output_path);
     }
     ok = true;
@@ -6644,7 +6780,7 @@ static void draw_topbar(App *app, Rectangle topbar_bounds, Rectangle map_bounds)
     x += col_input_w + 16.0f;
 
     float btn_w = 52.0f;
-    if (GuiButton((Rectangle){x, y, btn_w, row_h}, "Load")) load_level_header(app, map_bounds, true);
+    if (GuiButton((Rectangle){x, y, btn_w, row_h}, "Load")) load_level_header(app, map_bounds, &(Report){0}, true);
     x += btn_w + gap_sm;
     if (GuiButton((Rectangle){x, y, btn_w, row_h}, "Fit")) fit_camera(app, map_bounds);
     x += btn_w + gap_sm;
@@ -7113,11 +7249,30 @@ static void init_app(App *app, const char *asset_dir, const char *output_path, c
     scan_assets(&app->assets, asset_dir);
 }
 
+/* --regen: rebuilds the generated C of a level and its level_gen.h from their state blocks, without
+   a window. Strict: every problem is printed, and nothing is written if any of them is an error. */
+static int regen(const char *asset_dir, const char *output_path, const char *level_gen_path) {
+    SetTraceLogLevel(LOG_WARNING);
+    App app = {0};
+    init_app(&app, asset_dir, output_path, level_gen_path);
+    filter_assets_by_size(&app.assets, 64, 64);
+
+    Report r = {.strict = true};
+    bool loaded = load_level_header(&app, (Rectangle){0}, &r, false) && r.errors == 0;
+    bool written = loaded && write_level_gen_header(&app) && write_level_header(&app);
+    fprintf(stderr, "%s: %d error(s), %d warning(s), %s\n", output_path, r.errors, r.warnings,
+        written ? "regenerated" : loaded ? "write failed" : "nothing written");
+    return written ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
-    if (argc > 4) {
+    bool regen_mode = argc > 1 && strcmp(argv[1], "--regen") == 0;
+    if (regen_mode ? argc < 4 || argc > 5 : argc > 4) {
         fprintf(stderr, "Usage: %s [assets_dir] [output_file] [level_gen_file]\n", argv[0]);
+        fprintf(stderr, "       %s --regen assets_dir output_file [level_gen_file]\n", argv[0]);
         return 1;
     }
+    if (regen_mode) return regen(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
 
     const char *asset_dir = argc > 1 ? argv[1] : "assets";
     const char *output_path = argc > 2 ? argv[2] : "level.h";
@@ -7132,14 +7287,14 @@ int main(int argc, char **argv) {
     GuiSetStyle(DEFAULT, TEXT_SIZE, 14);
     SetExitKey(KEY_NULL);
 
-    load_asset_textures(&app.assets);
     filter_assets_by_size(&app.assets, 64, 64);
+    load_asset_textures(&app.assets);
     if (app.assets.length > 0) app.selected_asset = 0;
     else set_status(&app, "No image assets found in %s", asset_dir);
 
     Rectangle map_bounds = get_map_bounds();
     fit_camera(&app, map_bounds);
-    load_level_header(&app, map_bounds, false);
+    load_level_header(&app, map_bounds, &(Report){0}, false);
 
     bool running = true;
     while (running) {

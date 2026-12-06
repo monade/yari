@@ -124,7 +124,7 @@ assets: build/yari/bin/assets_packer build/yari/bin/font_baker
 	build/yari/bin/assets_packer example/kart/assets example/kart/main/assets.h 565 mono
 	build/yari/bin/font_baker example/kart/assets/font example/kart/main/fonts.h
 
-build/yari/bin/map_builder: src/tools/map_builder.c src/tools/raygui.h
+build/yari/bin/map_builder: build/yari src/tools/map_builder.c src/tools/raygui.h
 	$(CC) -Wall -Wextra -O2 $(RAYLIB_CFLAGS) -I./src/tools -o build/yari/bin/map_builder src/tools/map_builder.c $(RAYLIB_LIBS)
 map-builder: build/yari/bin/map_builder
 edit-fps: map-builder
