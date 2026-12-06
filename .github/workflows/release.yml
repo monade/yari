@@ -1,0 +1,43 @@
+name: release
+
+# Push a tag matching src/yari/idf_component.yml's version (e.g. v0.1.0) to publish
+# the yari SDK archives built by `make dist`, plus install.sh.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  dist:
+    strategy:
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl-dev libx11-dev
+      - run: make dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: build/yari-*.tar.gz
+
+  release:
+    needs: dist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the engine version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version: "\(.*\)"/\1/p' src/yari/idf_component.yml)"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz install.sh --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

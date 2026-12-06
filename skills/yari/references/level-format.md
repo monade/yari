@@ -1,8 +1,8 @@
 # Map builder level language (state version 4)
 
-The parser is `parse_state_line` in `src/tools/map_builder.c`; the writers are
-`append_level_state` and `append_level_gen_state`. When this file and the code disagree,
-the code wins.
+The parser is `parse_state_line` in the map builder (`src/tools/map_builder.c` in the yari
+repo); the writers are `append_level_state` and `append_level_gen_state`. When this file
+and the code disagree, the code wins.
 
 ## Contents
 
@@ -185,7 +185,7 @@ open a door, end the level).
 
 A 7x5 room split by a wall at `x = 3` with a half-open steel door at `(3, 2)`, a sand
 patch, a medikit pickup, a guard template, and a one-shot trigger in front of the door.
-It uses `example/fps/main/level_gen.h` (layers `PICKUP` 1, `ENEMY` 2, ...; callbacks
+It assumes a `level_gen.h` like the fps example's (layers `PICKUP` 1, `ENEMY` 2, ...; callbacks
 `pickup_medikit`, `update_mummy`, `init_mummy`, `cleanup_data`; animation `mummy`):
 
 ```

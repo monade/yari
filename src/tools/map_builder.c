@@ -4726,6 +4726,8 @@ static bool write_level_header(App *app) {
         str_appendf(&out, "        if (%s[i]) yr_start_loop_animation(&e.animation, *%s[i]);\n", animations_var, animations_var);
         str_append(&out, "        yr_create_entity(ctx, e);\n");
         str_append(&out, "    }\n");
+    } else {
+        str_append(&out, "    (void)ctx;\n");
     }
     str_append(&out, "}\n\n");
 

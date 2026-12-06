@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# yari: create, build and run YARI projects for desktop, web and ESP32.
+# Runs from an installed SDK (see `make dist`): bin/, src/yari, raylib/, template/, skills/.
+set -e
+
+YARI_HOME=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+export YARI_HOME
+SRC=$YARI_HOME/src/yari
+RAYLIB=$YARI_HOME/raylib
+ENGINE=(yari.c physics.c renderer_common.c yari_utils.c ht.c platform/raylib/inputs.c platform/raylib/renderer.c)
+ENGINE=("${ENGINE[@]/#/$SRC/}")
+CFLAGS=(-Wall -Wextra -O3 -I"$SRC")
+
+case $(uname -s) in
+    Darwin) DESKTOP_LIBS=(-framework Cocoa -framework IOKit -framework CoreVideo -framework OpenGL -framework CoreAudio)
+            CC_HINT="install the Xcode command line tools: xcode-select --install" ;;
+    *)      DESKTOP_LIBS=(-lGL -lm -lpthread -ldl -lrt -lX11)
+            CC_HINT="install a C compiler and the X11/OpenGL headers, e.g. apt install build-essential libx11-dev libgl-dev" ;;
+esac
+EMCC_HINT="install emsdk: https://emscripten.org/docs/getting_started/downloads.html"
+IDF_HINT="install ESP-IDF with EIM (https://docs.espressif.com/projects/idf-im-ui/en/latest/) or set IDF_PATH"
+
+die() { echo "yari: $*" >&2; exit 1; }
+# A tool is there only if it runs: macOS ships a cc stub without the command line
+# tools, and version managers install shims that fail without a selected version.
+works() { "$1" --version >/dev/null 2>&1; }
+need() { works "$1" || die "$1 not working: $2"; }
+
+usage() {
+    cat <<EOF
+usage: yari new <name>                  create a project in ./<name>
+       yari build [desktop|web|esp32]   build the current project (default: desktop)
+       yari run [desktop|web|esp32]     build and run it (esp32: flash and monitor)
+       yari map_builder [--regen] [level.h]
+                                        edit main/<level.h> (default: level.h)
+       yari doctor                      check the toolchains
+       yari version
+EOF
+    exit 1
+}
+
+# Walks up to the project root, the directory holding main/main.c.
+enter_project() {
+    while [ ! -f main/main.c ]; do
+        [ "$PWD" != / ] || die "not inside a yari project (no main/main.c found)"
+        cd ..
+    done
+    NAME=$(basename "$PWD")
+}
+
+# True when $1 is missing or older than anything under $2.
+stale() { [ ! -f "$1" ] || [ -n "$(find "$2" -newer "$1" -print -quit)" ]; }
+
+pack_assets() {
+    if stale main/assets.h assets; then "$YARI_HOME/bin/assets_packer" assets main/assets.h 565 mono >/dev/null; fi
+    if [ -d assets/font ] && stale main/fonts.h assets/font; then "$YARI_HOME/bin/font_baker" assets/font main/fonts.h >/dev/null; fi
+}
+
+# Prints the script that activates the ESP-IDF selected in the installer's registry:
+# EIM (IDF >= 6) writes an array, the older installer a map keyed by id.
+idf_script() {
+    if [ -n "$IDF_PATH" ]; then echo "$IDF_PATH/export.sh"; return; fi
+    python3 - 2>/dev/null <<'EOF' || true
+import json, os
+for f in ("~/.espressif/tools/eim_idf.json", "~/.espressif/esp_idf.json"):
+    try:
+        cfg = json.load(open(os.path.expanduser(f)))
+    except OSError:
+        continue
+    installs = cfg["idfInstalled"]
+    if isinstance(installs, dict):
+        installs = [dict(i, id=k) for k, i in installs.items()]
+    for i in installs:
+        if i["id"] == cfg.get("idfSelectedId"):
+            print(i.get("activationScript") or os.path.join(i["path"], "export.sh"))
+            raise SystemExit
+EOF
+}
+
+idf_env() {
+    command -v idf.py >/dev/null && return
+    local script
+    script=$(idf_script)
+    [ -f "$script" ] || die "ESP-IDF not found: $IDF_HINT"
+    . "$script" >/dev/null || die "failed to activate ESP-IDF with $script"
+}
+
+build_desktop() {
+    need cc "$CC_HINT"
+    mkdir -p build/desktop
+    cc "${CFLAGS[@]}" -DYR_MULTITHREAD -I"$RAYLIB/desktop/include" main/*.c "${ENGINE[@]}" \
+        "$SRC/platform/pthread/multithread.c" "$RAYLIB/desktop/lib/libraylib.a" "${DESKTOP_LIBS[@]}" \
+        -o "build/desktop/$NAME"
+}
+
+build_web() {
+    need emcc "$EMCC_HINT"
+    mkdir -p build/web
+    emcc "${CFLAGS[@]}" -DPLATFORM_WEB -DGRAPHICS_API_OPENGL_ES2 -I"$RAYLIB/web/include" main/*.c "${ENGINE[@]}" \
+        "$RAYLIB/web/lib/libraylib.a" -s USE_GLFW=3 -s INITIAL_MEMORY=33554432 \
+        --shell-file "$SRC/platform/raylib/shell.html" -o build/web/index.html
+}
+
+build_esp32() {
+    idf_env
+    idf.py -B build/esp32 build
+}
+
+cmd_build() {
+    local target=${1:-desktop}
+    case $target in desktop|web|esp32) ;; *) usage ;; esac
+    enter_project
+    pack_assets
+    "build_$target"
+}
+
+cmd_run() {
+    local target=${1:-desktop}
+    cmd_build "$target"
+    case $target in
+        desktop) exec "build/desktop/$NAME" ;;
+        web)     exec emrun build/web/index.html ;;
+        esp32)   exec idf.py -B build/esp32 flash monitor ;;
+    esac
+}
+
+cmd_new() {
+    local name=$1
+    [ -n "$name" ] || usage
+    [[ $name =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || die "invalid project name '$name': use letters, digits, _ and -"
+    [ ! -e "$name" ] || die "$name already exists"
+    cp -R "$YARI_HOME/template" "$name"
+    sed -i.bak "s/yari_project/$name/" "$name/CMakeLists.txt" && rm "$name/CMakeLists.txt.bak"
+    mkdir -p "$name/.agents/skills" "$name/.claude/skills"
+    cp -R "$YARI_HOME/skills/yari" "$name/.agents/skills/"
+    ln -s ../../.agents/skills/yari "$name/.claude/skills/yari"
+    echo "created $name: cd $name && yari run"
+}
+
+cmd_map_builder() {
+    local regen
+    if [ "$1" = --regen ]; then regen=--regen; shift; fi
+    enter_project
+    exec "$YARI_HOME/bin/map_builder" $regen assets "main/${1:-level.h}"
+}
+
+cmd_doctor() {
+    local ok=0
+    check() { if [ -n "$2" ]; then echo "ok       $1: $2"; else echo "missing  $1: $3"; ok=1; fi; }
+    check desktop "$(works cc && command -v cc)" "$CC_HINT"
+    check web "$(works emcc && command -v emcc)" "$EMCC_HINT"
+    local script
+    script=$(idf_script)
+    [ -f "$script" ] || script=
+    check esp32 "$script" "$IDF_HINT"
+    return $ok
+}
+
+cmd_version() { sed -n 's/^version: "\(.*\)"/\1/p' "$SRC/idf_component.yml"; }
+
+cmd=$1
+shift || usage
+case $cmd in
+    new|build|run|map_builder|doctor|version) "cmd_$cmd" "$@" ;;
+    *) usage ;;
+esac

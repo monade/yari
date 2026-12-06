@@ -18,6 +18,7 @@ runs on macOS, Linux and WebAssembly through raylib or SDL2.
 
 - [What is YARI?](#what-is-yari)
 - [Quick Start](#quick-start)
+  - [yari CLI](#yari-cli)
 - [Supported Targets](#supported-targets)
 - [Project Layout](#project-layout)
 - [Writing a Game](#writing-a-game)
@@ -66,6 +67,36 @@ The repository includes:
   setup.
 
 ## Quick Start
+
+### yari CLI
+
+The quickest way to start a game of your own. Install the CLI (macOS and Linux):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/monade/yari/main/install.sh | sh
+```
+
+It ships the engine sources, raylib for desktop and web, the map builder and the
+asset tools, so desktop builds need only a C compiler. Web builds need
+[emsdk](https://emscripten.org/docs/getting_started/downloads.html), ESP32 builds
+[ESP-IDF](https://docs.espressif.com/projects/idf-im-ui/en/latest/) (found through
+`$IDF_PATH` or the installer's registry in `~/.espressif`). `yari doctor` reports what
+is missing.
+
+```sh
+yari new mygame && cd mygame
+yari run                  # desktop
+yari run web              # build and open in the browser
+yari run esp32            # build, flash and monitor
+yari map_builder          # edit main/level.h
+```
+
+`yari build [desktop|web|esp32]` builds without running. A new project also gets the
+`yari` agent skill in `.agents/skills/yari`, linked from `.claude/skills/yari`.
+
+To build the CLI archive from this repo, run `make dist`: it writes
+`build/yari-<os>-<arch>.tar.gz` and unpacks it in `build/dist/yari`. Pushing a `v*` tag
+publishes the archives as a GitHub release.
 
 ### ESP32
 
@@ -198,7 +229,7 @@ symbols, such as `yr_draw_game()` and `YrContext`.
 
 ## Core API
 
-Full function reference: [CHEATSHEET.md](CHEATSHEET.md).
+Full function reference: [the cheatsheet](skills/yari/references/cheatsheet.md).
 
 ### Engine context
 
@@ -362,13 +393,13 @@ yr_foreach(&ctx->entities, kv) {
 
 ### Timers
 
-`YrTimer` is a lightweight countdown timer. See [CHEATSHEET.md](CHEATSHEET.md) for the full function list.
+`YrTimer` is a lightweight countdown timer. See [the cheatsheet](skills/yari/references/cheatsheet.md) for the full function list.
 
 The `count` field on `YrTimer` increments each time `yr_timer_loop` fires.
 
 ### Sprite Animation
 
-`YrAnimationStack` manages a stack of animations. An animation is described by a `YrAnimation` value (`frames`, `frame_count`, `duration`); push one with the helpers in [CHEATSHEET.md](CHEATSHEET.md). Popping the top animation (once its lifetime expires) resumes the one beneath it.
+`YrAnimationStack` manages a stack of animations. An animation is described by a `YrAnimation` value (`frames`, `frame_count`, `duration`); push one with the helpers in [the cheatsheet](skills/yari/references/cheatsheet.md). Popping the top animation (once its lifetime expires) resumes the one beneath it.
 
 Every `YrEntity` has its own `animation` stack, and `yr_draw_entities` advances each entity's stack and writes the result into `texture_id` automatically every frame - game code only ever pushes animations, it never needs to call an "advance" function for entities.
 
@@ -391,7 +422,7 @@ Alignment values (`enum lay_pos`): `YR_LAY_NONE`, `YR_LAY_CENTER`, `YR_LAY_CB` (
 
 Display modes (`enum lay_dis`): `YR_LAY_SCREEN` (position as absolute pixel x, y), `YR_LAY_NORM` (position as normalized 0..1 nx, ny).
 
-The struct params accept `.color`, `.align`, `.display`, `.box` (bounding box), and `.length`/`.draw_empty` as needed. See CHEATSHEET.md for all fields.
+The struct params accept `.color`, `.align`, `.display`, `.box` (bounding box), and `.length`/`.draw_empty` as needed. See [the cheatsheet](skills/yari/references/cheatsheet.md) for all fields.
 
 Example - looping idle with a one-shot attack that auto-pops, driven from an entity's `init`/`update` callbacks:
 

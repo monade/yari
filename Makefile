@@ -37,7 +37,7 @@ all: build/yari/lib/libyari_raylib.a build/yari/lib/libyari_sdl.a build/yari/lib
 # Desktop/web build artifacts only; ESP32 build dirs have their own
 # esp32-*-clean targets. Run before switching EXTRA_CFLAGS between builds.
 clean:
-	rm -rf build/*.o build/yari build/ray-base build/fps-raylib build/fps-sdl build/kart-raylib build/kart-sdl build/win
+	rm -rf build/*.o build/yari build/dist build/yari-*.tar.gz build/ray-base build/fps-raylib build/fps-sdl build/kart-raylib build/kart-sdl build/win
 
 # Lib yari
 
@@ -298,3 +298,42 @@ run-win: build/win/fps-raylib.exe
 	build/win/fps-raylib.exe
 run-kart-win: build/win/map_builder.exe
 	build/win/map_builder.exe
+
+# Distribution
+
+# `make dist` builds the self-contained SDK the yari CLI runs from (prebuilt tools,
+# engine sources, raylib for desktop and web, project template, agent skill) and packs it into
+# build/yari-<os>-<arch>.tar.gz, the archive published by .github/workflows/release.yml.
+RAYLIB_VERSION = 6.0
+RAYLIB_URL = https://github.com/raysan5/raylib/releases/download/$(RAYLIB_VERSION)/raylib-$(RAYLIB_VERSION)
+RAYLIB_DIST = external/raylib-$(RAYLIB_VERSION)
+DIST_OS := $(shell uname -s | sed 's/Darwin/macos/;s/Linux/linux/')
+DIST_ARCH := $(shell uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')
+DIST_RAYLIB := $(if $(filter macos,$(DIST_OS)),macos,linux_$(subst x64,amd64,$(DIST_ARCH)))
+DIST_LIBS := $(if $(filter macos,$(DIST_OS)),-framework Cocoa -framework IOKit -framework CoreVideo -framework OpenGL -framework CoreAudio,-lGL -lm -lpthread -ldl -lrt -lX11)
+DIST = build/dist/yari
+
+$(RAYLIB_DIST)/desktop:
+	mkdir -p $@
+	curl -fL $(RAYLIB_URL)_$(DIST_RAYLIB).tar.gz | tar xz --strip-components=1 -C $@
+
+$(RAYLIB_DIST)/web:
+	mkdir -p $(@D)
+	curl -fL $(RAYLIB_URL)_webassembly.zip -o $@.zip
+	unzip -q $@.zip -d $(@D) && mv $(@D)/raylib-$(RAYLIB_VERSION)_webassembly $@ && rm $@.zip
+
+.PHONY: dist
+dist: $(RAYLIB_DIST)/desktop $(RAYLIB_DIST)/web
+	rm -rf $(DIST) && mkdir -p $(DIST)/bin
+	git ls-files -co --exclude-standard src/yari template skills | tar chf - -T - | tar xf - -C $(DIST)
+	for p in desktop web; do \
+		mkdir -p $(DIST)/raylib/$$p/lib && \
+		cp -R $(RAYLIB_DIST)/$$p/include $(RAYLIB_DIST)/$$p/LICENSE $(DIST)/raylib/$$p/ && \
+		cp $(RAYLIB_DIST)/$$p/lib/libraylib*.a $(DIST)/raylib/$$p/lib/libraylib.a; \
+	done
+	cp src/tools/yari $(DIST)/bin/
+	$(CC) -O2 -o $(DIST)/bin/assets_packer src/tools/assets_packer.c -lm
+	$(CC) -O2 -o $(DIST)/bin/font_baker src/tools/font_baker.c -lm
+	$(CC) -O2 -I$(DIST)/raylib/desktop/include -Isrc/tools -o $(DIST)/bin/map_builder src/tools/map_builder.c \
+		$(DIST)/raylib/desktop/lib/libraylib.a $(DIST_LIBS)
+	tar czf build/yari-$(DIST_OS)-$(DIST_ARCH).tar.gz -C build/dist yari
